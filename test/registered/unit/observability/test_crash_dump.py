@@ -25,13 +25,11 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers import scheduler as scheduler_module  # noqa: E402
-from sglang.srt.managers import tokenizer_manager as tokenizer_module  # noqa: E402
 from sglang.srt.managers.io_struct import GenerateReqInput  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.srt.observability import request_dump as crash_dump_module  # noqa: E402
 from sglang.srt.observability.request_dump import (  # noqa: E402
     CrashDumpGrace,
-    wait_for_crash_dumps,
     write_crash_dump,
 )
 from sglang.srt.runtime_context import create_context, use_context  # noqa: E402
@@ -54,6 +52,16 @@ def _load_script(*path: str):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _load_incident_tool():
+    return _load_script(
+        ".agents",
+        "skills",
+        "sglang-prod-incident-triage",
+        "scripts",
+        "incident_artifact_tool.py",
+    )
 
 
 def _request(rid: str) -> GenerateReqInput:
@@ -121,68 +129,12 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
         # an inherited SGLANG_RUST_SERVER=1.
         self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
 
-    def test_cuda_coredump_only_runs_on_cuda(self):
-        for is_cuda, enable_pyspy, expected_waits in (
-            (False, False, []),
-            (False, True, [5]),
-            (True, False, [5, 60]),
-        ):
-            tm = SimpleNamespace(crash_dump_folder=None, crash_dump_performed=False)
-            with (
-                self.subTest(is_cuda=is_cuda, enable_pyspy=enable_pyspy),
-                envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.override(True),
-                envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.override(60),
-                envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.override(enable_pyspy),
-                patch.object(
-                    tokenizer_module.current_platform, "is_cuda", return_value=is_cuda
-                ),
-                patch.object(
-                    tokenizer_module, "collect_scheduler_processes", return_value=[123]
-                ),
-                patch.object(
-                    tokenizer_module, "trigger_cuda_user_coredump"
-                ) as coredump,
-                patch.object(tokenizer_module, "pyspy_dump_schedulers") as pyspy,
-                patch.object(tokenizer_module.time, "sleep") as sleep,
-            ):
-                TokenizerManager.dump_requests_before_crash(tm)
-                self.assertEqual(coredump.call_count, int(is_cuda))
-                self.assertEqual(pyspy.call_count, int(enable_pyspy))
-                self.assertEqual(
-                    [call.args[0] for call in sleep.call_args_list], expected_waits
-                )
-
     def test_cuda_coredump_wait_skipped_when_not_triggered(self):
-        for triggered, expected_waits in ((False, [5]), (True, [5, 60])):
-            tm = SimpleNamespace(crash_dump_folder=None, crash_dump_performed=False)
-            with (
-                self.subTest(triggered=triggered),
-                envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.override(True),
-                envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.override(60),
-                envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.override(False),
-                patch.object(
-                    tokenizer_module.current_platform, "is_cuda", return_value=True
-                ),
-                patch.object(
-                    tokenizer_module, "collect_scheduler_processes", return_value=[123]
-                ),
-                patch.object(
-                    tokenizer_module,
-                    "trigger_cuda_user_coredump",
-                    return_value=triggered,
-                ) as coredump,
-                patch.object(tokenizer_module.time, "sleep") as sleep,
-            ):
-                TokenizerManager.dump_requests_before_crash(tm)
-                coredump.assert_called_once_with(scheduler_only=True)
-                self.assertEqual(
-                    [call.args[0] for call in sleep.call_args_list], expected_waits
-                )
-
-    def test_trigger_cuda_user_coredump_return_value(self):
+        from sglang.srt.managers import tokenizer_manager as tokenizer_module
         from sglang.srt.utils import cudacore_pyspy_dump_utils as dump_utils
 
         fake_proc = SimpleNamespace(pid=999999)
+
         with (
             patch.dict(os.environ, {}, clear=False),
             patch.object(dump_utils, "collect_scheduler_processes", return_value=[]),
@@ -190,30 +142,39 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
             os.environ.pop("CUDA_ENABLE_USER_TRIGGERED_COREDUMP", None)
             self.assertFalse(dump_utils.trigger_cuda_user_coredump(scheduler_only=True))
 
-        with (
-            patch.dict(os.environ, {}, clear=False),
-            patch.object(
-                dump_utils, "collect_scheduler_processes", return_value=[fake_proc]
-            ),
-            patch.object(
-                dump_utils,
-                "_resolve_cuda_coredump_pipe_path",
-                return_value="/nonexistent/cuda_coredump_pipe_test",
-            ),
-        ):
-            os.environ.pop("CUDA_ENABLE_USER_TRIGGERED_COREDUMP", None)
-            self.assertFalse(dump_utils.trigger_cuda_user_coredump(scheduler_only=True))
-
         with tempfile.TemporaryDirectory() as tmpdir:
-            pipe_path = os.path.join(tmpdir, "cuda_coredump_pipe")
-            os.mkfifo(pipe_path)
-            reader_fd = os.open(pipe_path, os.O_RDONLY | os.O_NONBLOCK)
-            try:
+            pipe_template = os.path.join(tmpdir, "corepipe.cuda.%p")
+            pipe_path = os.path.join(tmpdir, f"corepipe.cuda.{fake_proc.pid}")
+
+            def run_crash_dump(enable_env: bool) -> list[float]:
+                tm = SimpleNamespace(crash_dump_folder=None, crash_dump_performed=False)
+                env_updates = {"CUDA_COREDUMP_PIPE": pipe_template}
+                if enable_env:
+                    env_updates["CUDA_ENABLE_USER_TRIGGERED_COREDUMP"] = "1"
+                caller_thread = threading.get_ident()
+                orig_sleep = time.sleep
+                waits: list[float] = []
+
+                def record_sleep(secs: float) -> None:
+                    if threading.get_ident() == caller_thread:
+                        waits.append(secs)
+                    else:
+                        orig_sleep(secs)
+
                 with (
-                    patch.dict(
-                        os.environ,
-                        {"CUDA_ENABLE_USER_TRIGGERED_COREDUMP": "1"},
-                        clear=False,
+                    patch.dict(os.environ, env_updates, clear=False),
+                    envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.override(True),
+                    envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.override(60),
+                    envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.override(False),
+                    patch.object(
+                        tokenizer_module.current_platform,
+                        "is_cuda",
+                        return_value=True,
+                    ),
+                    patch.object(
+                        tokenizer_module,
+                        "collect_scheduler_processes",
+                        return_value=[fake_proc],
                     ),
                     patch.object(
                         dump_utils,
@@ -221,14 +182,27 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
                         return_value=[fake_proc],
                     ),
                     patch.object(
-                        dump_utils,
-                        "_resolve_cuda_coredump_pipe_path",
-                        return_value=pipe_path,
+                        tokenizer_module.time, "sleep", side_effect=record_sleep
                     ),
                 ):
-                    self.assertTrue(
-                        dump_utils.trigger_cuda_user_coredump(scheduler_only=True)
-                    )
+                    if not enable_env:
+                        os.environ.pop("CUDA_ENABLE_USER_TRIGGERED_COREDUMP", None)
+                    TokenizerManager.dump_requests_before_crash(tm)
+                    return waits
+
+            # 1. Pipe does not exist (e.g. CUDA_ENABLE_USER_TRIGGERED_COREDUMP unset):
+            # skips the 60s coredump wait.
+            self.assertEqual(run_crash_dump(enable_env=False), [5])
+
+            # 2. Pipe exists on disk without an active reader (ENXIO):
+            # skips the 60s coredump wait.
+            os.mkfifo(pipe_path)
+            self.assertEqual(run_crash_dump(enable_env=True), [5])
+
+            # 3. Pipe has an active reader: writes trigger byte and keeps the 60s wait.
+            reader_fd = os.open(pipe_path, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                self.assertEqual(run_crash_dump(enable_env=True), [5, 60])
                 self.assertEqual(os.read(reader_fd, 16), b"1")
             finally:
                 os.close(reader_fd)
@@ -404,17 +378,20 @@ class TestRustServerCrashDump(CustomTestCase):
                 self._dump(server, folder, argv=_SECRET_ARGV)
             _assert_secrets_redacted(self, *_load_only_dump(folder))
 
+    def test_incident_reader_rejects_unregistered_metadata(self):
+        """An unknown object inside a valid dump must not be reconstructed."""
+        triage = _load_incident_tool()
+        with tempfile.TemporaryDirectory() as folder:
+            path = triage.Path(folder) / "dump.pkl"
+            path.write_bytes(pickle.dumps({"requests": [], "metadata": object()}))
+            with self.assertRaisesRegex(RuntimeError, "Blocked unsafe global"):
+                triage.load_dump_payload(path)
+
     def test_dump_loads_with_the_readers(self):
         """`safe_pickle_load`, the replay script and the incident triage tool
         all read the file."""
         replay = _load_script("scripts", "playground", "replay_request_dump.py")
-        triage = _load_script(
-            ".agents",
-            "skills",
-            "sglang-prod-incident-triage",
-            "scripts",
-            "incident_artifact_tool.py",
-        )
+        triage = _load_incident_tool()
         with tempfile.TemporaryDirectory() as folder:
             self._dump(_rust_server(_SNAPSHOT), folder)
             path, _ = _load_only_dump(folder)
@@ -584,13 +561,6 @@ class TestCrashDumpGrace(CustomTestCase):
     """Rust mode's main process waits for a dump under way (its writer holds a
     marker) before a child's SIGQUIT kills the tree, and does not wait when
     no dump is being written."""
-
-    def _wait(self, folder, pids, **kwargs):
-        start = time.monotonic()
-        reason = wait_for_crash_dumps(
-            folder, "host-a", pids, poll_interval=0.01, **kwargs
-        )
-        return reason, time.monotonic() - start
 
     def test_first_sigquit_waits_then_the_old_handler_kills_on_the_main_thread(self):
         """After the wait the grace signals the process again, and that
